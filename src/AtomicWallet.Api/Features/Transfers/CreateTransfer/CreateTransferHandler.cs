@@ -3,12 +3,16 @@ using AtomicWallet.Api.Common.Idempotency;
 using AtomicWallet.Api.Common.Persistence;
 using AtomicWallet.Api.Common.Persistence.Entities;
 using Microsoft.EntityFrameworkCore;
+using Polly;
+using Polly.Retry;
 
 namespace AtomicWallet.Api.Features.Transfers.CreateTransfer;
 
 public class CreateTransferHandler(
     WalletDbContext dbContext,
-    IdempotencyService idempotencyService)
+    IdempotencyService idempotencyService,
+    ILogger<CreateTransferHandler> logger
+)
 {
     public async Task<TransferResult> HandleAsync(
         string idempotencyKey,
@@ -18,22 +22,56 @@ public class CreateTransferHandler(
         var requestHash = IdempotencyService.ComputeRequestHash(request);
         var lockResult = await idempotencyService.TryAcquireLockAsync(idempotencyKey, requestHash, ct);
         
+        
+        if (lockResult.Outcome is not IdempotencyOutcome.Acquired)
+        {
+            return HandleTransferResultResponse(lockResult);
+        }
+
+
         try
         {
-            if (lockResult.Outcome is not IdempotencyOutcome.Acquired)
+            if (request.SourceAccountId != request.DestinationAccountId && request.Amount > 0)
             {
-                return HandleTransferResultResponse(lockResult);
+                ResiliencePipeline pipeline;
+                pipeline = new ResiliencePipelineBuilder()
+                    .AddTimeout(TimeSpan.FromSeconds(10))
+                    .AddRetry(new RetryStrategyOptions()
+                    {
+                        MaxRetryAttempts = 5,
+                        Delay = TimeSpan.FromMilliseconds(50),
+                        BackoffType = DelayBackoffType.Exponential,
+                        UseJitter = true,
+                        ShouldHandle = new PredicateBuilder()
+                            .Handle<DbUpdateConcurrencyException>(),
+                        OnRetry = args =>
+                        {
+                            logger.LogWarning(
+                                "Colisión optimista en intento {Attempt} para llave {IdempotencyKey}. Reintentando en {DelayMs}ms",
+                                args.AttemptNumber + 1,
+                                idempotencyKey,
+                                args.RetryDelay.TotalMilliseconds);
+                            dbContext.ChangeTracker.Clear();
+                            return ValueTask.CompletedTask;
+                        }
+                    })
+                    .Build();
+
+                return await pipeline.ExecuteAsync(
+                    async cancellationToken => await CreateTransfer(idempotencyKey, request, cancellationToken), ct);
             }
 
-            if (request.SourceAccountId != request.DestinationAccountId && request.Amount > 0)
-                return await CreateTransfer(idempotencyKey, request, ct);
-            
             await idempotencyService.ReleaseLockAsync(idempotencyKey, ct);
-            return new TransferResult(TransferStatus.BusinessError, StatusCodes.Status422UnprocessableEntity, null, "La cuenta de origen y destino no pueden ser la misma y el monto debe ser mayor a cero.");
+            return new TransferResult(TransferStatus.BusinessError, StatusCodes.Status422UnprocessableEntity, null,
+                "La cuenta de origen y destino no pueden ser la misma y el monto debe ser mayor a cero.");
         }
         catch (DbUpdateConcurrencyException ex)
         {
-            throw; // Relanza la excepción para que Polly la maneje en el Paso 5.
+            // Solo si Polly agoto sus reintentos 
+            await idempotencyService.ReleaseLockAsync(idempotencyKey, ct);
+            return new TransferResult(TransferStatus.ConcurrencyError, StatusCodes.Status503ServiceUnavailable, null,
+                "Demasiadas peticiones sobre esta cuenta"
+            );
         }
         catch (InvalidOperationException ex)
         {
@@ -64,7 +102,8 @@ public class CreateTransferHandler(
         };
     }
 
-    private async Task<TransferResult> CreateTransfer(string idempotencyKey, CreateTransferRequest request, CancellationToken ct)
+    private async Task<TransferResult> CreateTransfer(string idempotencyKey, CreateTransferRequest request,
+        CancellationToken ct)
     {
         await using var transaction = await dbContext.Database.BeginTransactionAsync(ct);
 

@@ -23,7 +23,8 @@ public enum TransferStatus
     Replayed = 2,          // Idempotencia: ya se había completado antes
     ConflictInProgress = 3,// Idempotencia: otro hilo la está ejecutando ahora mismo
     PayloadMismatch = 4,   // Idempotencia: misma llave con distinto payload
-    BusinessError = 5      // Cuenta no encontrada, moneda distinta o fondos insuficientes
+    BusinessError = 5,      // Cuenta no encontrada, moneda distinta o fondos insuficientes
+    ConcurrencyError = 6    // Error de concurrencia
 }
 
 public sealed record TransferResult(
