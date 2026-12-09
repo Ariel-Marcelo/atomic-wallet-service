@@ -35,11 +35,6 @@ public class IdempotencyService(WalletDbContext dbContext)
         {
             return await HandleIdempotencyLockResult(idempotencyKey, requestHash, ct, idempotencyRecord);
         }
-        catch (Exception ex)
-        {
-            return IdempotencyLockResult.UnknowError(StatusCodes.Status500InternalServerError,
-                $"Error inesperado al procesar request key {idempotencyKey}");
-        }
     }
 
     private async Task<IdempotencyLockResult> HandleIdempotencyLockResult(string idempotencyKey, string requestHash,
@@ -72,12 +67,6 @@ public class IdempotencyService(WalletDbContext dbContext)
 
     private static bool IsUniqueConstraintViolation(DbUpdateException exception)
     {
-        if (exception.InnerException is Microsoft.Data.SqlClient.SqlException sqlEx)
-        {
-            return sqlEx.Number is 2627 or 2601;
-        }
-
-        ;
-        return false;
+        return exception.InnerException is Microsoft.Data.SqlClient.SqlException { Number: 2627 or 2601 };
     }
 }
