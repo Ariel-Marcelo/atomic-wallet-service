@@ -90,7 +90,7 @@ sequenceDiagram
     API->>DB: SELECT Status, RequestHash, StatusCode, ResponsePayload FROM IdempotencyRecords
     DB-->>API: Status = 'Completed', StatusCode = 201, ResponsePayload = '{TxId: #9001}'
     Note right of API: NO toca las cuentas ni el Ledger
-    API-->>C2: 201 Created (Devuelve exactamente el ResponsePayload original)
+    API-->>C2: 201 Created + Idempotent-Replayed: true (ResponsePayload original)
 ```
 
 ---
@@ -150,16 +150,18 @@ En sistemas transaccionales bancarios existen dos estrategias principales para s
 | Criterio | Bloqueo Optimista (`rowversion` / `xmin`) | Bloqueo Pesimista (`SELECT ... FOR UPDATE`) |
 | :--- | :--- | :--- |
 | **Mecanismo** | No bloquea filas al leer. Verifica al hacer `UPDATE` que la versión (`RowVersion`) no haya cambiado desde la lectura. | Adquiere un bloqueo exclusivo (`X` / `U` lock) en el motor de BD desde el `SELECT` hasta el `COMMIT`/`ROLLBACK`. |
-| **Riesgo de Deadlocks** | **Nulo en lecturas.** Al no retener locks durante el cálculo de negocio, evita los clásicos *AB-BA Deadlocks* en transferencias cruzadas (`Cuenta A -> B` y `Cuenta B -> A` simultáneas). | **Alto** si las cuentas no se bloquean en un orden determinista estricto (ej. ordenar `AccountId` ascendente antes del `SELECT FOR UPDATE`). |
+| **Riesgo de Deadlocks** | **Muy bajo.** Al no retener locks exclusivos durante las lecturas ni la lógica de negocio, reduce drásticamente las ventanas de interbloqueo en transferencias cruzadas (`Cuenta A -> B` y `Cuenta B -> A` simultáneas). | **Alto** si las cuentas no se bloquean en un orden determinista estricto (ej. ordenar `AccountId` ascendente antes del `SELECT FOR UPDATE`). |
 | **Throughput y Escalabilidad** | **Muy Alto.** Las conexiones no quedan esperando en cola de locks en el motor SQL; el pool de hilos de .NET y las conexiones de BD se liberan rápido. | **Menor bajo carga.** Los hilos bloqueados retienen conexiones activas del pool, pudiendo causar *Connection Pool Starvation* si una transacción tarda. |
 | **Comportamiento ante Colisión** | Falla rápido (`0 rows affected`) y se recupera en milisegundos mediante *Exponential Backoff + Jitter*. | Encola las peticiones dentro del motor de base de datos hasta que venza el `lock_timeout`. |
 | **Escenario Ideal en Banca** | **Cuentas retail, billeteras P2P y cuentas corporativas estándar**, donde la probabilidad de que dos transacciones golpeen la misma cuenta en el mismo milisegundo es baja a moderada. | **Cuentas "calientes" (*Hot Accounts*)** de altísima contención (ej. cuenta concentradora de un gran comercio con miles de cobros por segundo), o mediante particionamiento de saldos (*Sharded Counters* / *Append-Only Ledger*). |
 
-> **Nota sobre Prevención de Deadlocks:** Incluso en operaciones que actualizan dos cuentas (`Origen` y `Destino`) dentro de una misma transacción, el servicio ordena las operaciones por `AccountId` de forma determinista para eliminar cualquier posibilidad de interbloqueo a nivel de página o fila durante el `COMMIT`.
+> **Nota sobre Deadlocks:** Las cuentas se cargan ordenadas por `AccountId` y no se retienen locks de escritura durante las lecturas bajo `READ COMMITTED`. Aunque esto reduce fuertemente la probabilidad de interbloqueos en transferencias cruzadas (`A -> B` y `B -> A` concurrentes, cubierto en la suite de pruebas), el orden exacto de adquisición de locks exclusivos durante `SaveChangesAsync` depende de cómo EF Core y SQL Server ejecutan los `UPDATE` en el motor.
 
 ---
 
 ## Modelo de Datos
+
+> **Nota de esquema:** Las relaciones entre tablas se mantienen mediante índices (`IX` / `UK`) en la migración inicial sin restricciones `FOREIGN KEY` físicas configuradas en `WalletDbContext`.
 
 ```mermaid
 erDiagram
@@ -168,44 +170,45 @@ erDiagram
     IDEMPOTENCY_RECORDS ||--o| TRANSFERS : "garantiza unicidad"
 
     ACCOUNTS {
-        uuid Id PK
-        string AccountNumber UK
-        string OwnerName
-        decimal Balance "DECIMAL(18,4) - Nunca float"
-        string Currency "ISO 4217 (USD, EUR, PEN)"
-        bytea RowVersion "Concurrency Token (rowversion / xmin)"
-        datetime UpdatedAt
+        uniqueidentifier Id PK
+        nvarchar AccountNumber UK "nvarchar(30)"
+        nvarchar OwnerName "nvarchar(150)"
+        decimal Balance "decimal(18,4) - Nunca float"
+        nvarchar Currency "nvarchar(3) - ISO 4217 (USD, EUR, PEN)"
+        rowversion RowVersion "Concurrency Token nativo de SQL Server"
+        datetime2 UpdatedAt
     }
 
     IDEMPOTENCY_RECORDS {
-        string IdempotencyKey PK "Header Idempotency-Key (UNIQUE)"
-        string RequestHash "SHA-256 del payload para detectar mal uso"
-        string Status "InProgress | Completed"
-        int StatusCode "Código HTTP original (201, 422, etc.)"
-        jsonb ResponsePayload "Cuerpo JSON exacto de la respuesta original"
-        datetime CreatedAt
-        datetime LockedUntil "TTL para recuperar locks huérfanos por crash"
-        datetime CompletedAt
+        nvarchar IdempotencyKey PK "nvarchar(100) - Header Idempotency-Key"
+        nvarchar RequestHash "nvarchar(64) - SHA-256 del payload normalizado"
+        nvarchar Status "nvarchar(20) - InProgress | Completed"
+        int StatusCode "Código HTTP original (201)"
+        nvarchar ResponsePayload "nvarchar(max) - JSON exacto de la respuesta original"
+        datetime2 CreatedAt
+        datetime2 LockedUntil "TTL para recuperar locks huérfanos por crash"
+        datetime2 CompletedAt
     }
 
     TRANSFERS {
-        uuid Id PK
-        string IdempotencyKey FK
-        uuid SourceAccountId FK
-        uuid DestinationAccountId FK
-        decimal Amount "DECIMAL(18,4)"
-        string Reference
-        datetime CreatedAt
+        uniqueidentifier Id PK
+        nvarchar IdempotencyKey UK "nvarchar(100) - Índice único (defensa en profundidad)"
+        uniqueidentifier SourceAccountId
+        uniqueidentifier DestinationAccountId
+        decimal Amount "decimal(18,4)"
+        nvarchar Currency "nvarchar(3) - ISO 4217"
+        nvarchar Reference "nvarchar(250)"
+        datetime2 CreatedAt
     }
 
     LEDGER_ENTRIES {
-        uuid Id PK
-        uuid TransferId FK
-        uuid AccountId FK
-        string EntryType "DEBIT (-Monto) | CREDIT (+Monto)"
-        decimal Amount "DECIMAL(18,4)"
-        decimal BalanceAfter "Snapshot auditable del saldo resultante"
-        datetime CreatedAt
+        uniqueidentifier Id PK
+        uniqueidentifier TransferId "Indexado (IX_LedgerEntries_TransferId)"
+        uniqueidentifier AccountId "Indexado (IX_LedgerEntries_AccountId)"
+        nvarchar EntryType "nvarchar(10) - Debit (-Monto) | Credit (+Monto)"
+        decimal Amount "decimal(18,4)"
+        decimal BalanceAfter "decimal(18,4) - Snapshot auditable del saldo resultante"
+        datetime2 CreatedAt
     }
 ```
 
@@ -217,13 +220,14 @@ El servicio implementa una validación estricta del ciclo de vida de la llave de
 
 | Estado de `IdempotencyKey` | Condición Adicional | Respuesta HTTP | Acción del Sistema |
 | :--- | :--- | :--- | :--- |
-| **No existe** | Payload válido | `201 Created` | Inserta llave en `InProgress`, ejecuta transferencia, guarda respuesta y cambia a `Completed` en la misma transacción. |
-| **Existe (`InProgress`)** | `LockedUntil > UTCNow` y mismo `RequestHash` | `409 Conflict` | Indica al cliente que la operación original sigue en vuelo (`"Esta transferencia ya está en proceso"`). No toca las cuentas. |
-| **Existe (`InProgress`)** | `LockedUntil < UTCNow` (Crash previo del servidor) | `201 Created` | Toma posesión del lock huérfano expirado y reejecuta la transferencia de forma segura. |
-| **Existe (`Completed`)** | Mismo `RequestHash` | `200 OK` / `201 Created` | **Short-circuit:** Devuelve instantáneamente el `ResponsePayload` y `StatusCode` almacenados sin tocar cuentas ni ejecutar lógica de negocio. |
-| **Existe (`InProgress` o `Completed`)** | **Diferente `RequestHash`** | `422 Unprocessable Entity` | Rechaza la petición por reutilización inválida de una misma llave con parámetros distintos (protección contra bugs del cliente). |
-| **No existe** | Fallo de regla de negocio (ej. Saldo Insuficiente) | `422 Unprocessable Entity` | Registra el resultado determinista o libera la llave según política, garantizando que nunca se cobre dos veces. |
-| **No existe** | Contención extrema tras agotar reintentos de Polly | `503 Service Unavailable` | Hace rollback y elimina/libera el registro `InProgress` para permitir que el cliente reintente con la misma `Idempotency-Key`. |
+| **Inválida / Ausente** | Header vacío, >100 chars o formato inválido; o payload inválido (>4 decimales, `Reference` faltante, moneda inválida) | `400 Bad Request` | Rechaza la petición en el endpoint antes de adquirir lock o tocar la base de datos. |
+| **No existe** | Payload válido | `201 Created` | Inserta llave en `InProgress`, ejecuta transferencia, guarda respuesta (`StatusCode = 201`) y cambia a `Completed` en la misma transacción. |
+| **Existe (`InProgress`)** | `LockedUntil >= UTCNow` y mismo `RequestHash` | `409 Conflict` | Indica al cliente que la operación original sigue en vuelo (`IDEMPOTENCY_CONFLICT`). No toca las cuentas. |
+| **Existe (`InProgress`)** | `LockedUntil < UTCNow` (Crash previo del servidor) | `201 Created` | Reclama atómicamente el lock expirado mediante `ExecuteUpdateAsync` (CAS sobre `LockedUntil`) y ejecuta la transferencia; cualquier competidor concurrente recibe `409 Conflict`. |
+| **Existe (`Completed`)** | Mismo `RequestHash` (normalizado en monto, moneda y referencia) | `201 Created` (`Idempotent-Replayed: true`) | **Short-circuit:** Devuelve instantáneamente el `ResponsePayload` y el `StatusCode` (`201`) almacenados junto con el header `Idempotent-Replayed: true`, sin tocar cuentas ni ejecutar lógica de negocio. |
+| **Existe (`InProgress` o `Completed`)** | **Diferente `RequestHash`** | `422 Unprocessable Entity` | Rechaza la petición (`IDEMPOTENCY_PAYLOAD_MISMATCH`) por reutilización inválida de una misma llave con parámetros distintos. |
+| **No existe** | Fallo de regla de negocio (ej. Saldo Insuficiente, moneda distinta o cuentas iguales) | `422 Unprocessable Entity` | **Política de liberación:** elimina el lock `InProgress` sin guardar estado `Completed`, permitiendo al cliente reintentar con la misma llave tras corregir la condición (ej. recargar saldo). |
+| **No existe** | Contención extrema tras agotar reintentos (`HIGH_CONTENTION`) o timeout de Polly (`TRANSFER_TIMEOUT`) | `503 Service Unavailable` | Hace rollback y libera el registro `InProgress` (con `CancellationToken.None`) para permitir que el cliente reintente de forma segura con la misma `Idempotency-Key`. |
 
 ---
 
@@ -231,10 +235,10 @@ El servicio implementa una validación estricta del ciclo de vida de la llave de
 
 - **Arquitectura:** Vertical Slice Architecture (organizado por *Features* de negocio, alta cohesión y bajo acoplamiento)
 - **Runtime & Framework:** .NET 8 (ASP.NET Core Minimal APIs)
-- **Base de Datos & ORM:** SQL Server 2022 (en Docker) + Entity Framework Core 8 (`rowversion` nativo y manejo de errores SQL `2627`/`2601`)
-- **Resiliencia:** `Microsoft.Extensions.Resilience` / **Polly v8** (Retry Pipeline con *Exponential Backoff + Decorrelated Jitter* para `DbUpdateConcurrencyException`)
-- **Validación & Errores:** FluentValidation + ProblemDetails (RFC 9457)
-- **Testing:** xUnit, FluentAssertions y pruebas de concurrencia real lanzando múltiples hilos paralelos (`Task.WhenAll`) contra SQL Server
+- **Base de Datos & ORM:** SQL Server 2022 (en Docker) + Entity Framework Core 8 (`rowversion` nativo, `ExecuteUpdateAsync`/`ExecuteDeleteAsync` y manejo de errores SQL `2627`/`2601`)
+- **Resiliencia:** `Microsoft.Extensions.Resilience` / **Polly v8** (Timeout + Retry Pipeline con *Exponential Backoff + Jitter* para `DbUpdateConcurrencyException`)
+- **Validación & Errores:** Validación explícita de entrada en endpoints Minimal API (`400`) + invariantes de dominio (`DomainException`) con respuestas JSON estructuradas (`{ ErrorCode, Error }`)
+- **Testing:** `xUnit` + `WebApplicationFactory<Program>` (`Microsoft.AspNetCore.Mvc.Testing`) con pruebas de concurrencia real lanzando múltiples hilos paralelos (`Task.WhenAll`) contra SQL Server
 
 ---
 

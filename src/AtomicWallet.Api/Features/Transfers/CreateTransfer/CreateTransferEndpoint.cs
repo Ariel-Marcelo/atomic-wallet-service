@@ -18,6 +18,7 @@ public static partial class CreateTransferEndpoint
             [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey,
             CreateTransferRequest request,
             CreateTransferHandler handler,
+            HttpContext httpContext,
             CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(idempotencyKey))
@@ -41,6 +42,11 @@ public static partial class CreateTransferEndpoint
             }
 
             var result = await handler.HandleAsync(normalizedKey, request, ct);
+
+            if (result.Status == TransferStatus.Replayed)
+            {
+                httpContext.Response.Headers["Idempotent-Replayed"] = "true";
+            }
 
             return result.Status switch
             {

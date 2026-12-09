@@ -50,7 +50,7 @@ public class IdempotencyService(WalletDbContext dbContext)
         if (existingRecord.RequestHash != requestHash)
             return IdempotencyLockResult.PayloadMismatch();
         if (existingRecord.Status == IdempotencyStatus.Completed)
-            return IdempotencyLockResult.AlreadyCompleted(existingRecord.StatusCode ?? 200,
+            return IdempotencyLockResult.AlreadyCompleted(existingRecord.StatusCode ?? StatusCodes.Status201Created,
                 existingRecord.ResponsePayload ?? string.Empty);
         if (!existingRecord.IsLockExpired()) return IdempotencyLockResult.ConflictInProgress();
 

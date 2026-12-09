@@ -105,13 +105,18 @@ public class TransferConcurrencyTests(WebApplicationFactory<Program> factory)
             .Where(r => r.StatusCode == HttpStatusCode.Created);
 
         var transferIds = new List<Guid>();
-        if (transferIds == null) throw new ArgumentNullException(nameof(transferIds));
         foreach (var response in createdResponses)
         {
             var payload = await response.Content.ReadFromJsonAsync<CreateTransferResponse>();
             Assert.NotNull(payload);
             transferIds.Add(payload.TransferId);
         }
+
+        Assert.Equal(2, transferIds.Count);
+        Assert.Equal(transferIds[0], transferIds[1]);
+        Assert.False(responseA.Headers.Contains("Idempotent-Replayed"));
+        Assert.True(responseB.Headers.TryGetValues("Idempotent-Replayed", out var replayedValues));
+        Assert.Equal("true", Assert.Single(replayedValues));
 
         var bodyC = await responseC.Content.ReadAsStringAsync();
         Assert.True(responseC.StatusCode == HttpStatusCode.UnprocessableEntity,
@@ -166,5 +171,33 @@ public class TransferConcurrencyTests(WebApplicationFactory<Program> factory)
         
         Assert.Equal(0, accountALast.Balance);
         Assert.Equal(100, accountBLast.Balance);
+    }
+
+    // =========================================================================
+    // TEST 5: Transferencias Cruzadas Simultáneas (A -> B y B -> A)
+    // =========================================================================
+    [Fact]
+    public async Task CrossedConcurrentTransfers_BetweenSamePairOfAccounts_ShouldConserveTotalBalanceWithoutDeadlocks()
+    {
+        var accountA = await CreateAccountAsync(1000);
+        var accountB = await CreateAccountAsync(1000);
+
+        var aToB = Enumerable.Range(0, 5).Select(_ => SendTransferAsync(
+            $"idem-{Guid.NewGuid()}",
+            new CreateTransferRequest(accountA.Id, accountB.Id, 10, "USD", "CRUCE A->B")));
+
+        var bToA = Enumerable.Range(0, 5).Select(_ => SendTransferAsync(
+            $"idem-{Guid.NewGuid()}",
+            new CreateTransferRequest(accountB.Id, accountA.Id, 10, "USD", "CRUCE B->A")));
+
+        var responseMessages = await Task.WhenAll(aToB.Concat(bToA));
+
+        Assert.All(responseMessages, response => Assert.Equal(HttpStatusCode.Created, response.StatusCode));
+
+        var accountALast = await GetAccountAsync(accountA.Id);
+        var accountBLast = await GetAccountAsync(accountB.Id);
+
+        Assert.Equal(1000, accountALast.Balance);
+        Assert.Equal(1000, accountBLast.Balance);
     }
 }

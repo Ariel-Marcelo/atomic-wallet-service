@@ -4,7 +4,7 @@ public enum IdempotencyOutcome
 {
     Acquired = 1,          // Llave libre (o lock huérfano expirado reclamado) -> Procesar transferencia
     ConflictInProgress = 2,// Otro hilo la está procesando ahora mismo -> Responder 409 Conflict
-    AlreadyCompleted = 3,  // Ya terminó antes -> Devolver el ResponsePayload guardado (200/201)
+    AlreadyCompleted = 3,  // Ya terminó antes -> Devolver el ResponsePayload guardado (201)
     PayloadMismatch = 4    // Misma llave pero cambiaron el monto o cuentas -> Responder 422 Unprocessable Entity
 }
 
