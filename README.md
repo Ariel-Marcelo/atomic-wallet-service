@@ -1,8 +1,10 @@
 # Atomic Wallet Service — Idempotency & Concurrency Control in .NET 8
 
-Servicio transaccional de billetera digital y transferencias financieras construido con **.NET 8**, diseñado para garantizar **consistencia fuerte**, **ejecución exactamente una vez (*exactly-once semantics* a nivel de negocio)** y **alta concurrencia sin bloqueos de base de datos**.
+[![CI](https://github.com/Ariel-Marcelo/atomic-wallet-service/actions/workflows/ci.yml/badge.svg)](https://github.com/Ariel-Marcelo/atomic-wallet-service/actions/workflows/ci.yml)
 
-Este proyecto implementa los patrones estándar de la industria financiera y pasarelas de pago (inspirado en especificaciones como el draft *IETF `Idempotency-Key` HTTP Header* y arquitecturas de Stripe/Adyen) para resolver dos problemas críticos en sistemas distribuidos bancarios:
+Servicio transaccional de billetera digital y transferencias financieras construido con **.NET 8**, diseñado para garantizar **consistencia fuerte**, **ejecución exactamente una vez (*exactly-once semantics* a nivel de negocio)** y **alta concurrencia sin bloqueos pesimistas**.
+
+Este proyecto está inspirado en patrones estándar de la industria financiera y pasarelas de pago (como el draft *IETF `Idempotency-Key` HTTP Header* y arquitecturas de Stripe/Adyen) para resolver dos problemas críticos en sistemas distribuidos bancarios:
 1. **Peticiones duplicadas** por reintentos de red, *timeouts* o doble clic del cliente (**Idempotencia Atómica**).
 2. **Condiciones de carrera (*Race Conditions*)** y **Sobregiros (*Double-Spending*)** cuando múltiples hilos operan sobre la misma cuenta simultáneamente (**Control de Concurrencia Optimista + Resiliencia con Backoff Exponencial y Jitter**).
 
@@ -17,6 +19,7 @@ Este proyecto implementa los patrones estándar de la industria financiera y pas
 - [Decisión Arquitectónica: Bloqueo Optimista vs. Bloqueo Pesimista](#decisión-arquitectónica-bloqueo-optimista-vs-bloqueo-pesimista)
 - [Modelo de Datos](#modelo-de-datos)
 - [Matriz de Respuestas HTTP (Semántica de Idempotencia)](#matriz-de-respuestas-http-semántica-de-idempotencia)
+- [Alcance y Limitaciones](#alcance-y-limitaciones)
 - [Stack Tecnológico](#stack-tecnológico)
 - [Ejecución y Pruebas de Estrés](#ejecución-y-pruebas-de-estrés)
 
@@ -216,7 +219,7 @@ erDiagram
 
 ## Matriz de Respuestas HTTP (Semántica de Idempotencia)
 
-El servicio implementa una validación estricta del ciclo de vida de la llave de idempotencia para cubrir todos los casos borde de producción:
+El servicio implementa una validación estricta del ciclo de vida de la llave de idempotencia para cubrir los casos borde principales:
 
 | Estado de `IdempotencyKey` | Condición Adicional | Respuesta HTTP | Acción del Sistema |
 | :--- | :--- | :--- | :--- |
@@ -231,12 +234,25 @@ El servicio implementa una validación estricta del ciclo de vida de la llave de
 
 ---
 
+## Alcance y Limitaciones
+
+Este servicio está acotado intencionalmente al núcleo transaccional de idempotencia y control de concurrencia. Las siguientes limitaciones quedan fuera del alcance actual y se documentan de forma explícita:
+
+- **Sin autenticación ni control de propiedad de cuentas:** los endpoints no validan identidad (JWT/OAuth) ni verifican que el caller sea titular de `SourceAccountId`.
+- **Sin claves foráneas físicas:** las relaciones en `Transfers` y `LedgerEntries` están indexadas en la migración inicial, pero no tienen constraints `FOREIGN KEY` físicas en `WalletDbContext`.
+- **Sin purga automática de llaves de idempotencia:** los registros `Completed` en `IdempotencyRecords` no se eliminan automáticamente; en producción convendría un proceso de retención/limpieza (ej. purgar registros mayores a 24–72 h).
+- **Contención extrema en una misma cuenta (`503`):** bajo picos agresivos sobre el mismo par de cuentas, algunas peticiones pueden agotar los 5 reintentos de Polly y responder `503 Service Unavailable` (`HIGH_CONTENTION`) para que el cliente reintente con la misma llave (en una prueba de estrés de 50 hilos simultáneos sobre la misma cuenta se obtuvieron **45 respuestas `201 Created` y 5 respuestas `503`**, con saldo final 100% consistente).
+- **Invariante entre timeout de Polly y TTL del lock:** el timeout total de Polly (**10 s**) debe mantenerse estrictamente menor que la duración del lock de idempotencia (**30 s**). Esta invariante reduce drásticamente la ventana de que un worker lento siga ejecutándose después de que otro reintento reclame el lock expirado.
+- **`ReleaseLockAsync` sin token de propiedad (*fencing token*):** la liberación del lock elimina el registro `InProgress` por `IdempotencyKey` sin verificar un identificador de propietario del lock. Añadir un *fencing token* queda planteado como mejora de fase 2.
+
+---
+
 ## Stack Tecnológico
 
 - **Arquitectura:** Vertical Slice Architecture (organizado por *Features* de negocio, alta cohesión y bajo acoplamiento)
 - **Runtime & Framework:** .NET 8 (ASP.NET Core Minimal APIs)
-- **Base de Datos & ORM:** SQL Server 2022 (en Docker) + Entity Framework Core 8 (`rowversion` nativo, `ExecuteUpdateAsync`/`ExecuteDeleteAsync` y manejo de errores SQL `2627`/`2601`)
-- **Resiliencia:** `Microsoft.Extensions.Resilience` / **Polly v8** (Timeout + Retry Pipeline con *Exponential Backoff + Jitter* para `DbUpdateConcurrencyException`)
+- **Base de Datos & ORM:** SQL Server 2022 (en Docker) + Entity Framework Core 8 (`rowversion` nativo, `ExecuteUpdateAsync`/`ExecuteDeleteAsync` y manejo de errores SQL `2627`/`2601`/`1205`)
+- **Resiliencia:** `Microsoft.Extensions.Resilience` / **Polly v8** (Timeout + Retry Pipeline con *Exponential Backoff + Jitter* para `DbUpdateConcurrencyException` y deadlocks SQL `1205`)
 - **Validación & Errores:** Validación explícita de entrada en endpoints Minimal API (`400`) + invariantes de dominio (`DomainException`) con respuestas JSON estructuradas (`{ ErrorCode, Error }`)
 - **Testing:** `xUnit` + `WebApplicationFactory<Program>` (`Microsoft.AspNetCore.Mvc.Testing`) con pruebas de concurrencia real lanzando múltiples hilos paralelos (`Task.WhenAll`) contra SQL Server
 
@@ -245,7 +261,7 @@ El servicio implementa una validación estricta del ciclo de vida de la llave de
 ## Ejecución y Pruebas de Estrés
 
 ### Requisitos Previos
-- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
+- [.NET 9 SDK (9.0.200 o superior)](https://dotnet.microsoft.com/download/dotnet/9.0) + Runtime de [.NET 8](https://dotnet.microsoft.com/download/dotnet/8.0) *(el target framework del proyecto sigue siendo `net8.0`; se requiere el CLI de .NET 9.0.200+ para soportar la solución `AtomicWallet.slnx`)*
 - [Docker Desktop](https://www.docker.com/products/docker-desktop/) (para levantar la instancia de SQL Server 2022)
 
 ### Comandos Rápidos
