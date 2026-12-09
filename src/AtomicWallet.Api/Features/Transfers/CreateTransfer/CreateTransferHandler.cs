@@ -160,15 +160,18 @@ public class CreateTransferHandler(
         if (sourceAccount is null || destinationAccount is null)
             throw new DomainException("ACCOUNT_NOT_FOUND", "No se pudo procesar la transferencia con las cuentas indicadas.");
 
-        if (!sourceAccount.Currency.Equals(request.Currency, StringComparison.OrdinalIgnoreCase)
-            || !destinationAccount.Currency.Equals(request.Currency, StringComparison.OrdinalIgnoreCase))
+        var normalizedCurrency = request.Currency.Trim();
+        var normalizedReference = request.Reference.Trim();
+
+        if (!sourceAccount.Currency.Equals(normalizedCurrency, StringComparison.OrdinalIgnoreCase)
+            || !destinationAccount.Currency.Equals(normalizedCurrency, StringComparison.OrdinalIgnoreCase))
             throw new DomainException("CURRENCY_MISMATCH", "Las cuentas deben tener la misma moneda que la transferencia.");
 
         sourceAccount.Debit(request.Amount);
         destinationAccount.Credit(request.Amount);
 
         var transfer = new Transfer(idempotencyKey, request.SourceAccountId, request.DestinationAccountId,
-            request.Amount, request.Currency, request.Reference);
+            request.Amount, normalizedCurrency, normalizedReference);
         dbContext.Transfers.Add(transfer);
 
         var debitEntry = new LedgerEntry(transfer.Id, sourceAccount.Id, LedgerEntryType.Debit, -request.Amount,

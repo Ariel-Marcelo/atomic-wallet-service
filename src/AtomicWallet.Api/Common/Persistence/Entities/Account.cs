@@ -28,6 +28,9 @@ public class Account
         if (initialBalance < 0)
             throw new ArgumentException("El saldo inicial no puede ser negativo.", nameof(initialBalance));
 
+        if (decimal.Round(initialBalance, 4) != initialBalance)
+            throw new ArgumentException("El saldo inicial no puede tener más de 4 decimales.", nameof(initialBalance));
+
         if (string.IsNullOrWhiteSpace(currency) || currency.Trim().Length != 3)
             throw new ArgumentException("La moneda debe ser un código ISO 4217 válido de 3 letras (ej. USD, PEN, EUR).", nameof(currency));
 
@@ -44,6 +47,9 @@ public class Account
         if (amount <= 0)
             throw new DomainException("INVALID_AMOUNT", "El monto a debitar debe ser mayor a cero.");
 
+        if (decimal.Round(amount, 4) != amount)
+            throw new DomainException("INVALID_AMOUNT", "El monto a debitar no puede tener más de 4 decimales.");
+
         if (Balance < amount)
             throw new InsufficientFundsException(AccountNumber, Balance, amount);
 
@@ -55,6 +61,9 @@ public class Account
     {
         if (amount <= 0)
             throw new DomainException("INVALID_AMOUNT", "El monto a acreditar debe ser mayor a cero.");
+
+        if (decimal.Round(amount, 4) != amount)
+            throw new DomainException("INVALID_AMOUNT", "El monto a acreditar no puede tener más de 4 decimales.");
 
         Balance += amount;
         UpdatedAt = DateTime.UtcNow;

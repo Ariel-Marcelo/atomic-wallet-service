@@ -6,6 +6,8 @@ namespace AtomicWallet.Api.Features.Transfers.CreateTransfer;
 public static partial class CreateTransferEndpoint
 {
     private const int MaxIdempotencyKeyLength = 100;
+    private const int MaxReferenceLength = 250;
+    private const decimal MaxTransferAmount = 99_999_999_999_999.9999m;
 
     [GeneratedRegex(@"^[a-zA-Z0-9\-_.:]+$")]
     private static partial Regex IdempotencyKeyPattern();
@@ -32,6 +34,12 @@ public static partial class CreateTransferEndpoint
                 });
             }
 
+            var validationError = ValidateTransferRequest(request);
+            if (validationError is not null)
+            {
+                return Results.BadRequest(new { Error = validationError });
+            }
+
             var result = await handler.HandleAsync(normalizedKey, request, ct);
 
             return result.Status switch
@@ -46,5 +54,25 @@ public static partial class CreateTransferEndpoint
             };
         })
         .WithTags("Transfers");
+    }
+
+    private static string? ValidateTransferRequest(CreateTransferRequest request)
+    {
+        if (request.SourceAccountId == Guid.Empty || request.DestinationAccountId == Guid.Empty)
+            return "Los identificadores de cuenta de origen y destino son obligatorios.";
+
+        if (Math.Abs(request.Amount) > MaxTransferAmount)
+            return "El monto excede el límite permitido.";
+
+        if (decimal.Round(request.Amount, 4) != request.Amount)
+            return "El monto no puede tener más de 4 decimales.";
+
+        if (string.IsNullOrWhiteSpace(request.Currency) || request.Currency.Trim().Length != 3)
+            return "La moneda debe ser un código ISO 4217 válido de 3 letras (ej. USD, PEN, EUR).";
+
+        if (string.IsNullOrWhiteSpace(request.Reference) || request.Reference.Trim().Length > MaxReferenceLength)
+            return $"La referencia es obligatoria y no puede superar los {MaxReferenceLength} caracteres.";
+
+        return null;
     }
 }
