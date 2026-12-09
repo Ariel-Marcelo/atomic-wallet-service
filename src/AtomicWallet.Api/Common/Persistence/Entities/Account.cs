@@ -1,3 +1,5 @@
+using AtomicWallet.Api.Common.Domain;
+
 namespace AtomicWallet.Api.Common.Persistence.Entities;
 
 public class Account
@@ -40,10 +42,10 @@ public class Account
     public void Debit(decimal amount)
     {
         if (amount <= 0)
-            throw new InvalidOperationException("El monto a debitar debe ser mayor a cero.");
+            throw new DomainException("INVALID_AMOUNT", "El monto a debitar debe ser mayor a cero.");
 
         if (Balance < amount)
-            throw new InvalidOperationException($"Fondos insuficientes en la cuenta {AccountNumber}. Saldo actual: {Balance:F2}, Solicitado: {amount:F2}");
+            throw new InsufficientFundsException(AccountNumber, Balance, amount);
 
         Balance -= amount;
         UpdatedAt = DateTime.UtcNow;
@@ -52,7 +54,7 @@ public class Account
     public void Credit(decimal amount)
     {
         if (amount <= 0)
-            throw new InvalidOperationException("El monto a acreditar debe ser mayor a cero.");
+            throw new DomainException("INVALID_AMOUNT", "El monto a acreditar debe ser mayor a cero.");
 
         Balance += amount;
         UpdatedAt = DateTime.UtcNow;

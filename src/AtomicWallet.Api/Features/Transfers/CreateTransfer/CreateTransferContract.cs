@@ -31,4 +31,5 @@ public sealed record TransferResult(
     TransferStatus Status,
     int HttpStatusCode,
     string? JsonPayload = null,
-    string? ErrorMessage = null);
+    string? ErrorMessage = null,
+    string? ErrorCode = null);

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AtomicWallet.Api.Common.Domain;
 using AtomicWallet.Api.Common.Idempotency;
 using AtomicWallet.Api.Common.Persistence;
 using AtomicWallet.Api.Common.Persistence.Entities;
@@ -63,23 +64,42 @@ public class CreateTransferHandler(
 
             await idempotencyService.ReleaseLockAsync(idempotencyKey, ct);
             return new TransferResult(TransferStatus.BusinessError, StatusCodes.Status422UnprocessableEntity, null,
-                "La cuenta de origen y destino no pueden ser la misma y el monto debe ser mayor a cero.");
+                "La cuenta de origen y destino no pueden ser la misma y el monto debe ser mayor a cero.",
+                "INVALID_TRANSFER");
         }
-        catch (DbUpdateConcurrencyException ex)
+        catch (DbUpdateConcurrencyException)
         {
-            // Solo si Polly agoto sus reintentos 
+            // Solo si Polly agotó sus reintentos
             await idempotencyService.ReleaseLockAsync(idempotencyKey, ct);
             return new TransferResult(TransferStatus.ConcurrencyError, StatusCodes.Status503ServiceUnavailable, null,
-                "Demasiadas peticiones sobre esta cuenta"
-            );
+                "Alta contención sobre la cuenta. Intente nuevamente con la misma llave de idempotencia.",
+                "HIGH_CONTENTION");
         }
-        catch (InvalidOperationException ex)
+        catch (DomainException ex)
         {
+            if (ex is InsufficientFundsException insufficientFunds)
+            {
+                logger.LogWarning(
+                    "Fondos insuficientes en cuenta {AccountNumber} (Saldo: {Balance}, Solicitado: {Requested}) para llave {IdempotencyKey}",
+                    insufficientFunds.AccountNumber,
+                    insufficientFunds.CurrentBalance,
+                    insufficientFunds.RequestedAmount,
+                    idempotencyKey);
+            }
+            else
+            {
+                logger.LogWarning(
+                    "Error de dominio {ErrorCode} para llave {IdempotencyKey}: {Message}",
+                    ex.ErrorCode,
+                    idempotencyKey,
+                    ex.Message);
+            }
+
             await idempotencyService.ReleaseLockAsync(idempotencyKey, ct);
             return new TransferResult(TransferStatus.BusinessError, StatusCodes.Status422UnprocessableEntity, null,
-                ex.Message);
+                ex.Message, ex.ErrorCode);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
             await idempotencyService.ReleaseLockAsync(idempotencyKey, ct);
             throw;
@@ -92,10 +112,12 @@ public class CreateTransferHandler(
         {
             IdempotencyOutcome.PayloadMismatch => new TransferResult(TransferStatus.PayloadMismatch,
                 StatusCodes.Status422UnprocessableEntity, null,
-                "Ya existe una transferencia diferente procesandose con el misma llave de idempotencia."),
+                "La llave de idempotencia ya fue utilizada con parámetros diferentes.",
+                "IDEMPOTENCY_PAYLOAD_MISMATCH"),
             IdempotencyOutcome.ConflictInProgress => new TransferResult(TransferStatus.ConflictInProgress,
                 StatusCodes.Status409Conflict, null,
-                "Otra transferencia con la misma llave de idempotencia está siendo procesada actualmente."),
+                "Otra transferencia con la misma llave de idempotencia está siendo procesada actualmente.",
+                "IDEMPOTENCY_CONFLICT"),
             IdempotencyOutcome.AlreadyCompleted => new TransferResult(TransferStatus.Replayed,
                 lockResult.CachedStatusCode ?? StatusCodes.Status201Created, lockResult.CachedResponsePayload, null),
             _ => throw new InvalidOperationException($"Resultado de idempotencia inesperado: {lockResult.Outcome}")
@@ -116,11 +138,11 @@ public class CreateTransferHandler(
         var destinationAccount = accounts.FirstOrDefault(a => a.Id == request.DestinationAccountId);
 
         if (sourceAccount is null || destinationAccount is null)
-            throw new InvalidOperationException("Una o ambas cuentas no existen.");
+            throw new DomainException("ACCOUNT_NOT_FOUND", "No se pudo procesar la transferencia con las cuentas indicadas.");
 
         if (!sourceAccount.Currency.Equals(request.Currency, StringComparison.OrdinalIgnoreCase)
             || !destinationAccount.Currency.Equals(request.Currency, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Las cuentas deben tener la misma moneda que la transferencia.");
+            throw new DomainException("CURRENCY_MISMATCH", "Las cuentas deben tener la misma moneda que la transferencia.");
 
         sourceAccount.Debit(request.Amount);
         destinationAccount.Credit(request.Amount);

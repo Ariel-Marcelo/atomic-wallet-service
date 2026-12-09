@@ -23,10 +23,10 @@ public static class CreateTransferEndpoint
             {
                 TransferStatus.Created or TransferStatus.Replayed => Results.Content(result.JsonPayload!,
                     "application/json", statusCode: result.HttpStatusCode),
-                TransferStatus.ConflictInProgress => Results.Conflict(new { Error = result.ErrorMessage }),
-                TransferStatus.PayloadMismatch => Results.UnprocessableEntity(new { Error = result.ErrorMessage }),
-                TransferStatus.BusinessError => Results.UnprocessableEntity(new { Error = result.ErrorMessage }),
-                TransferStatus.ConcurrencyError => Results.Json(new { Error = result.ErrorMessage },  statusCode: StatusCodes.Status503ServiceUnavailable),
+                TransferStatus.ConflictInProgress => Results.Conflict(new { result.ErrorCode, Error = result.ErrorMessage }),
+                TransferStatus.PayloadMismatch => Results.UnprocessableEntity(new { result.ErrorCode, Error = result.ErrorMessage }),
+                TransferStatus.BusinessError => Results.UnprocessableEntity(new { result.ErrorCode, Error = result.ErrorMessage }),
+                TransferStatus.ConcurrencyError => Results.Json(new { result.ErrorCode, Error = result.ErrorMessage }, statusCode: StatusCodes.Status503ServiceUnavailable),
                 _ => throw new InvalidOperationException($"Estado de transferencia inesperado: {result.Status}")
             };
         })
