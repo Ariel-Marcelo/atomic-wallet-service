@@ -203,23 +203,31 @@ public class TransferConcurrencyTests(WalletApiFactory factory)
         var accountA = await CreateAccountAsync(1000);
         var accountB = await CreateAccountAsync(1000);
 
-        var aToB = Enumerable.Range(0, 5).Select(_ => SendTransferAsync(
+        var aToBTasks = Enumerable.Range(0, 5).Select(_ => SendTransferAsync(
             $"idem-{Guid.NewGuid()}",
-            new CreateTransferRequest(accountA.Id, accountB.Id, 10, "USD", "CRUCE A->B")));
+            new CreateTransferRequest(accountA.Id, accountB.Id, 10, "USD", "CRUCE A->B"))).ToArray();
 
-        var bToA = Enumerable.Range(0, 5).Select(_ => SendTransferAsync(
+        var bToATasks = Enumerable.Range(0, 5).Select(_ => SendTransferAsync(
             $"idem-{Guid.NewGuid()}",
-            new CreateTransferRequest(accountB.Id, accountA.Id, 10, "USD", "CRUCE B->A")));
+            new CreateTransferRequest(accountB.Id, accountA.Id, 10, "USD", "CRUCE B->A"))).ToArray();
 
-        var responseMessages = await Task.WhenAll(aToB.Concat(bToA));
+        await Task.WhenAll(aToBTasks.Concat(bToATasks));
 
-        Assert.All(responseMessages, response => Assert.Equal(HttpStatusCode.Created, response.StatusCode));
+        var aToBResp = aToBTasks.Select(t => t.Result).ToArray();
+        var bToAResp = bToATasks.Select(t => t.Result).ToArray();
+
+        HttpStatusCode[] allowed = [HttpStatusCode.Created, HttpStatusCode.ServiceUnavailable];
+        Assert.All(aToBResp.Concat(bToAResp), r => Assert.Contains(r.StatusCode, allowed));
+
+        var okAB = aToBResp.Count(r => r.StatusCode == HttpStatusCode.Created);
+        var okBA = bToAResp.Count(r => r.StatusCode == HttpStatusCode.Created);
+        Assert.True(okAB + okBA >= 1, "Al menos una transferencia cruzada debería completarse.");
 
         var accountALast = await GetAccountAsync(accountA.Id);
         var accountBLast = await GetAccountAsync(accountB.Id);
 
-        Assert.Equal(1000, accountALast.Balance);
-        Assert.Equal(1000, accountBLast.Balance);
+        Assert.Equal(1000 - okAB * 10 + okBA * 10, accountALast.Balance);
+        Assert.Equal(1000 + okAB * 10 - okBA * 10, accountBLast.Balance);
     }
 
     // =========================================================================

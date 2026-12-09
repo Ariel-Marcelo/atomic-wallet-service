@@ -4,6 +4,7 @@ using AtomicWallet.Api.Common.Domain;
 using AtomicWallet.Api.Common.Idempotency;
 using AtomicWallet.Api.Common.Persistence;
 using AtomicWallet.Api.Common.Persistence.Entities;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Polly;
 using Polly.Retry;
@@ -54,11 +55,13 @@ public class CreateTransferHandler(
                         BackoffType = DelayBackoffType.Exponential,
                         UseJitter = true,
                         ShouldHandle = new PredicateBuilder()
-                            .Handle<DbUpdateConcurrencyException>(),
+                            .Handle<DbUpdateConcurrencyException>()
+                            .Handle<DbUpdateException>(IsDeadlock)
+                            .Handle<SqlException>(IsDeadlock),
                         OnRetry = args =>
                         {
                             logger.LogWarning(
-                                "Colisión optimista en intento {Attempt} para llave {IdempotencyKey}. Reintentando en {DelayMs}ms",
+                                "Colisión optimista o deadlock en intento {Attempt} para llave {IdempotencyKey}. Reintentando en {DelayMs}ms",
                                 args.AttemptNumber + 1,
                                 idempotencyKey,
                                 args.RetryDelay.TotalMilliseconds);
@@ -77,9 +80,9 @@ public class CreateTransferHandler(
                 "La cuenta de origen y destino no pueden ser la misma y el monto debe ser mayor a cero.",
                 "INVALID_TRANSFER");
         }
-        catch (DbUpdateConcurrencyException)
+        catch (Exception ex) when (ex is DbUpdateConcurrencyException || IsDeadlock(ex))
         {
-            // Solo si Polly agotó sus reintentos
+            // Solo si Polly agotó sus reintentos por colisión optimista o deadlock (SQL 1205)
             await idempotencyService.ReleaseLockAsync(idempotencyKey, CancellationToken.None);
             return new TransferResult(TransferStatus.ConcurrencyError, StatusCodes.Status503ServiceUnavailable, null,
                 "Alta contención sobre la cuenta. Intente nuevamente con la misma llave de idempotencia.",
@@ -207,6 +210,9 @@ public class CreateTransferHandler(
 
         return new TransferResult(TransferStatus.Created, StatusCodes.Status201Created, responseJson);
     }
+
+    private static bool IsDeadlock(Exception ex) =>
+        ex is SqlException { Number: 1205 } || ex.InnerException is SqlException { Number: 1205 };
 
     private static string NormalizeAmount(decimal amount) =>
         (amount == 0 ? 0m : amount).ToString("0.############################", CultureInfo.InvariantCulture);
