@@ -42,8 +42,9 @@ public class IdempotencyService(WalletDbContext dbContext)
         IdempotencyRecord idempotencyRecord)
     {
         dbContext.Entry(idempotencyRecord).State = EntityState.Detached;
-        var existingRecord =
-            await dbContext.IdempotencyRecords.FirstOrDefaultAsync(r => r.IdempotencyKey == idempotencyKey, ct);
+        var existingRecord = await dbContext.IdempotencyRecords
+            .AsNoTracking()
+            .FirstOrDefaultAsync(r => r.IdempotencyKey == idempotencyKey, ct);
         if (existingRecord is null)
             return IdempotencyLockResult.ConflictInProgress();
         if (existingRecord.RequestHash != requestHash)
@@ -53,9 +54,16 @@ public class IdempotencyService(WalletDbContext dbContext)
                 existingRecord.ResponsePayload ?? string.Empty);
         if (!existingRecord.IsLockExpired()) return IdempotencyLockResult.ConflictInProgress();
 
-        existingRecord.RenewLock(_defaultLockDuration);
-        await dbContext.SaveChangesAsync(ct);
-        return IdempotencyLockResult.Acquired();
+        var newLock = DateTime.UtcNow.Add(_defaultLockDuration);
+        var claimed = await dbContext.IdempotencyRecords
+            .Where(r => r.IdempotencyKey == idempotencyKey
+                        && r.Status == IdempotencyStatus.InProgress
+                        && r.LockedUntil == existingRecord.LockedUntil)
+            .ExecuteUpdateAsync(s => s.SetProperty(r => r.LockedUntil, newLock), ct);
+
+        return claimed == 1
+            ? IdempotencyLockResult.Acquired()
+            : IdempotencyLockResult.ConflictInProgress();
     }
 
     public async Task ReleaseLockAsync(string idempotencyKey, CancellationToken ct = default)
