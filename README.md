@@ -251,17 +251,24 @@ El servicio implementa una validación estricta del ciclo de vida de la llave de
 ### Comandos Rápidos
 
 ```bash
-# 1. Levantar SQL Server 2022 en Docker
+# 1. Crear archivo .env local a partir de la plantilla (ignorado por Git)
+cp .env.example .env
+
+# 2. Levantar SQL Server 2022 en Docker (lee MSSQL_SA_PASSWORD desde .env)
 docker compose up -d
 
-# 2. Restaurar dependencias y aplicar migraciones
+# 3. Exportar la cadena de conexión en tu sesión (o usar dotnet user-secrets)
+# En Bash: export $(grep -v '^#' .env | xargs)
+# En PowerShell: $env:ConnectionStrings__WalletDb = "Server=localhost,1433;Database=AtomicWalletDb;User Id=sa;Password=<tu-password>;TrustServerCertificate=True;"
+
+# 4. Compilar y aplicar migraciones
 dotnet build
 dotnet ef database update --project src/AtomicWallet.Api
 
-# 3. Ejecutar la suite de pruebas (incluye tests de colisión de concurrencia e idempotencia)
+# 5. Ejecutar la suite de pruebas (aplica migraciones automáticamente)
 dotnet test --logger "console;verbosity=detailed"
 
-# 4. Iniciar la API
+# 6. Iniciar la API
 dotnet run --project src/AtomicWallet.Api
 ```
 
