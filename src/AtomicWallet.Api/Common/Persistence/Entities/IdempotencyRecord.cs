@@ -26,28 +26,28 @@ public class IdempotencyRecord
 
     private IdempotencyRecord() { }
 
-    public IdempotencyRecord(string idempotencyKey, string requestHash, TimeSpan lockDuration)
+    public IdempotencyRecord(string idempotencyKey, string requestHash, TimeSpan lockDuration, DateTime? utcNow = null)
     {
         IdempotencyKey = idempotencyKey;
         RequestHash = requestHash;
         Status = IdempotencyStatus.InProgress;
-        CreatedAt = DateTime.UtcNow;
+        CreatedAt = utcNow ?? DateTime.UtcNow;
         LockedUntil = CreatedAt.Add(lockDuration);
     }
 
-    public void MarkAsCompleted(int statusCode, string responsePayload)
+    public void MarkAsCompleted(int statusCode, string responsePayload, DateTime? utcNow = null)
     {
         Status = IdempotencyStatus.Completed;
         StatusCode = statusCode;
         ResponsePayload = responsePayload;
-        CompletedAt = DateTime.UtcNow;
+        CompletedAt = utcNow ?? DateTime.UtcNow;
     }
 
-    public bool IsLockExpired() =>
-        Status == IdempotencyStatus.InProgress && DateTime.UtcNow > LockedUntil;
+    public bool IsLockExpired(DateTime? utcNow = null) =>
+        Status == IdempotencyStatus.InProgress && (utcNow ?? DateTime.UtcNow) > LockedUntil;
 
-    public void RenewLock(TimeSpan lockDuration)
+    public void RenewLock(TimeSpan lockDuration, DateTime? utcNow = null)
     {
-        LockedUntil = DateTime.UtcNow.Add(lockDuration);
+        LockedUntil = (utcNow ?? DateTime.UtcNow).Add(lockDuration);
     }
 }

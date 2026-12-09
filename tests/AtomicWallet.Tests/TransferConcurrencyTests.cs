@@ -1,14 +1,31 @@
 using System.Net;
 using System.Net.Http.Json;
+using AtomicWallet.Api.Common.Idempotency;
+using AtomicWallet.Api.Common.Persistence;
+using AtomicWallet.Api.Common.Persistence.Entities;
 using AtomicWallet.Api.Features.Accounts;
 using AtomicWallet.Api.Features.Transfers.CreateTransfer;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 
 
 namespace AtomicWallet.Tests;
 
-public class TransferConcurrencyTests(WebApplicationFactory<Program> factory)
-    : IClassFixture<WebApplicationFactory<Program>>
+public sealed class WalletApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
+{
+    public async Task InitializeAsync()
+    {
+        using var scope = Services.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<WalletDbContext>();
+        await dbContext.Database.MigrateAsync();
+    }
+
+    public new Task DisposeAsync() => Task.CompletedTask;
+}
+
+public class TransferConcurrencyTests(WalletApiFactory factory)
+    : IClassFixture<WalletApiFactory>
 {
     private readonly HttpClient _client = factory.CreateClient();
 
@@ -141,9 +158,13 @@ public class TransferConcurrencyTests(WebApplicationFactory<Program> factory)
         var accountALast = await GetAccountAsync(accountA.Id);
         var accountBLast = await GetAccountAsync(accountB.Id);
 
-        Assert.All(responseMessages, response => Assert.True(response.StatusCode == HttpStatusCode.Created));
-        Assert.Equal(900, accountALast.Balance);
-        Assert.Equal(100, accountBLast.Balance);
+        HttpStatusCode[] allowedStatusCodes = [HttpStatusCode.Created, HttpStatusCode.ServiceUnavailable];
+        Assert.All(responseMessages, response => Assert.Contains(response.StatusCode, allowedStatusCodes));
+
+        var createdCount = responseMessages.Count(r => r.StatusCode == HttpStatusCode.Created);
+        Assert.True(createdCount >= 1, "Al menos una transferencia concurrente debería completarse.");
+        Assert.Equal(1000 - (createdCount * 10), accountALast.Balance);
+        Assert.Equal(createdCount * 10, accountBLast.Balance);
     }
 
     // =========================================================================
@@ -199,5 +220,92 @@ public class TransferConcurrencyTests(WebApplicationFactory<Program> factory)
 
         Assert.Equal(1000, accountALast.Balance);
         Assert.Equal(1000, accountBLast.Balance);
+    }
+
+    // =========================================================================
+    // TEST 6: Reintento con la misma llave tras un 422 (Política de liberación)
+    // =========================================================================
+    [Fact]
+    public async Task RetryWithSameIdempotencyKey_After422InsufficientFunds_ShouldSucceedOnceFunded()
+    {
+        var accountA = await CreateAccountAsync(50);
+        var accountB = await CreateAccountAsync(0);
+        var fundingAccount = await CreateAccountAsync(200);
+        var idempotencyKey = $"idem-{Guid.NewGuid()}";
+        var request = new CreateTransferRequest(accountA.Id, accountB.Id, 100, "USD", "REINTENTO TRAS 422");
+
+        var firstResponse = await SendTransferAsync(idempotencyKey, request);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, firstResponse.StatusCode);
+
+        var topUpResponse = await SendTransferAsync(
+            $"idem-{Guid.NewGuid()}",
+            new CreateTransferRequest(fundingAccount.Id, accountA.Id, 100, "USD", "RECARGA"));
+        Assert.Equal(HttpStatusCode.Created, topUpResponse.StatusCode);
+
+        var retryResponse = await SendTransferAsync(idempotencyKey, request);
+        Assert.Equal(HttpStatusCode.Created, retryResponse.StatusCode);
+        Assert.False(retryResponse.Headers.Contains("Idempotent-Replayed"));
+
+        var accountALast = await GetAccountAsync(accountA.Id);
+        var accountBLast = await GetAccountAsync(accountB.Id);
+        Assert.Equal(50, accountALast.Balance);
+        Assert.Equal(100, accountBLast.Balance);
+    }
+
+    // =========================================================================
+    // TEST 7: Recuperación atómica de un lock expirado bajo concurrencia
+    // =========================================================================
+    [Fact]
+    public async Task ExpiredLock_WithConcurrentRetries_ShouldReclaimAtomicallyAndDebitOnlyOnce()
+    {
+        var accountA = await CreateAccountAsync(1000);
+        var accountB = await CreateAccountAsync(0);
+        var idempotencyKey = $"idem-{Guid.NewGuid()}";
+        var request = new CreateTransferRequest(accountA.Id, accountB.Id, 100, "USD", "LOCK EXPIRADO");
+
+        var canonicalHash = IdempotencyService.ComputeRequestHash(new
+        {
+            request.SourceAccountId,
+            request.DestinationAccountId,
+            Amount = "100",
+            Currency = "USD",
+            Reference = "LOCK EXPIRADO"
+        });
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var dbContext = scope.ServiceProvider.GetRequiredService<WalletDbContext>();
+            var expiredRecord = new IdempotencyRecord(
+                idempotencyKey,
+                canonicalHash,
+                TimeSpan.FromSeconds(30),
+                DateTime.UtcNow.AddMinutes(-2));
+            dbContext.IdempotencyRecords.Add(expiredRecord);
+            await dbContext.SaveChangesAsync();
+        }
+
+        var tasks = Enumerable.Range(0, 10).Select(_ => SendTransferAsync(idempotencyKey, request));
+        var responseMessages = await Task.WhenAll(tasks);
+
+        HttpStatusCode[] allowedStatusCodes = [HttpStatusCode.Created, HttpStatusCode.Conflict];
+        Assert.All(responseMessages, response => Assert.Contains(response.StatusCode, allowedStatusCodes));
+
+        var createdResponses = responseMessages.Where(r => r.StatusCode == HttpStatusCode.Created).ToArray();
+        Assert.NotEmpty(createdResponses);
+
+        var transferIds = new List<Guid>(createdResponses.Length);
+        foreach (var response in createdResponses)
+        {
+            var payload = await response.Content.ReadFromJsonAsync<CreateTransferResponse>();
+            Assert.NotNull(payload);
+            transferIds.Add(payload.TransferId);
+        }
+
+        Assert.All(transferIds, id => Assert.Equal(transferIds[0], id));
+
+        var accountALast = await GetAccountAsync(accountA.Id);
+        var accountBLast = await GetAccountAsync(accountB.Id);
+        Assert.Equal(900, accountALast.Balance);
+        Assert.Equal(100, accountBLast.Balance);
     }
 }

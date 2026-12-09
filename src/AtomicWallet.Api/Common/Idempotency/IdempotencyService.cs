@@ -7,7 +7,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace AtomicWallet.Api.Common.Idempotency;
 
-public class IdempotencyService(WalletDbContext dbContext)
+public class IdempotencyService(WalletDbContext dbContext, TimeProvider timeProvider)
 {
     private static readonly TimeSpan _defaultLockDuration = TimeSpan.FromSeconds(30);
 
@@ -24,7 +24,8 @@ public class IdempotencyService(WalletDbContext dbContext)
         string requestHash,
         CancellationToken ct = default)
     {
-        var idempotencyRecord = new IdempotencyRecord(idempotencyKey, requestHash, _defaultLockDuration);
+        var now = timeProvider.GetUtcNow().UtcDateTime;
+        var idempotencyRecord = new IdempotencyRecord(idempotencyKey, requestHash, _defaultLockDuration, now);
         try
         {
             dbContext.IdempotencyRecords.Add(idempotencyRecord);
@@ -52,9 +53,11 @@ public class IdempotencyService(WalletDbContext dbContext)
         if (existingRecord.Status == IdempotencyStatus.Completed)
             return IdempotencyLockResult.AlreadyCompleted(existingRecord.StatusCode ?? StatusCodes.Status201Created,
                 existingRecord.ResponsePayload ?? string.Empty);
-        if (!existingRecord.IsLockExpired()) return IdempotencyLockResult.ConflictInProgress();
 
-        var newLock = DateTime.UtcNow.Add(_defaultLockDuration);
+        var now = timeProvider.GetUtcNow().UtcDateTime;
+        if (!existingRecord.IsLockExpired(now)) return IdempotencyLockResult.ConflictInProgress();
+
+        var newLock = now.Add(_defaultLockDuration);
         var claimed = await dbContext.IdempotencyRecords
             .Where(r => r.IdempotencyKey == idempotencyKey
                         && r.Status == IdempotencyStatus.InProgress
