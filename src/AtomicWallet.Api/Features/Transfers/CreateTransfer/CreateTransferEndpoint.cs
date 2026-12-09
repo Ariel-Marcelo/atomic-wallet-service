@@ -1,9 +1,15 @@
+using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Mvc;
 
 namespace AtomicWallet.Api.Features.Transfers.CreateTransfer;
 
-public static class CreateTransferEndpoint
+public static partial class CreateTransferEndpoint
 {
+    private const int MaxIdempotencyKeyLength = 100;
+
+    [GeneratedRegex(@"^[a-zA-Z0-9\-_.:]+$")]
+    private static partial Regex IdempotencyKeyPattern();
+
     public static void MapTransferEndpoints(this IEndpointRouteBuilder app)
     {
         app.MapPost("/api/v1/transfers", async (
@@ -17,7 +23,16 @@ public static class CreateTransferEndpoint
                 return Results.BadRequest(new { Error = "El header 'Idempotency-Key' es obligatorio." });
             }
 
-            var result = await handler.HandleAsync(idempotencyKey.Trim(), request, ct);
+            var normalizedKey = idempotencyKey.Trim();
+            if (normalizedKey.Length > MaxIdempotencyKeyLength || !IdempotencyKeyPattern().IsMatch(normalizedKey))
+            {
+                return Results.BadRequest(new
+                {
+                    Error = $"El header 'Idempotency-Key' debe tener como máximo {MaxIdempotencyKeyLength} caracteres y contener solo letras, números o los símbolos '-', '_', '.', ':'."
+                });
+            }
+
+            var result = await handler.HandleAsync(normalizedKey, request, ct);
 
             return result.Status switch
             {

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using AtomicWallet.Api.Common.Domain;
 using AtomicWallet.Api.Common.Idempotency;
@@ -6,6 +7,7 @@ using AtomicWallet.Api.Common.Persistence.Entities;
 using Microsoft.EntityFrameworkCore;
 using Polly;
 using Polly.Retry;
+using Polly.Timeout;
 
 namespace AtomicWallet.Api.Features.Transfers.CreateTransfer;
 
@@ -20,7 +22,15 @@ public class CreateTransferHandler(
         CreateTransferRequest request,
         CancellationToken ct = default)
     {
-        var requestHash = IdempotencyService.ComputeRequestHash(request);
+        var canonicalPayload = new
+        {
+            request.SourceAccountId,
+            request.DestinationAccountId,
+            Amount = NormalizeAmount(request.Amount),
+            Currency = request.Currency?.Trim().ToUpperInvariant() ?? string.Empty,
+            Reference = request.Reference?.Trim() ?? string.Empty
+        };
+        var requestHash = IdempotencyService.ComputeRequestHash(canonicalPayload);
         var lockResult = await idempotencyService.TryAcquireLockAsync(idempotencyKey, requestHash, ct);
         
         
@@ -62,7 +72,7 @@ public class CreateTransferHandler(
                     async cancellationToken => await CreateTransfer(idempotencyKey, request, cancellationToken), ct);
             }
 
-            await idempotencyService.ReleaseLockAsync(idempotencyKey, ct);
+            await idempotencyService.ReleaseLockAsync(idempotencyKey, CancellationToken.None);
             return new TransferResult(TransferStatus.BusinessError, StatusCodes.Status422UnprocessableEntity, null,
                 "La cuenta de origen y destino no pueden ser la misma y el monto debe ser mayor a cero.",
                 "INVALID_TRANSFER");
@@ -70,10 +80,20 @@ public class CreateTransferHandler(
         catch (DbUpdateConcurrencyException)
         {
             // Solo si Polly agotó sus reintentos
-            await idempotencyService.ReleaseLockAsync(idempotencyKey, ct);
+            await idempotencyService.ReleaseLockAsync(idempotencyKey, CancellationToken.None);
             return new TransferResult(TransferStatus.ConcurrencyError, StatusCodes.Status503ServiceUnavailable, null,
                 "Alta contención sobre la cuenta. Intente nuevamente con la misma llave de idempotencia.",
                 "HIGH_CONTENTION");
+        }
+        catch (TimeoutRejectedException)
+        {
+            logger.LogWarning(
+                "Tiempo de espera agotado al procesar la transferencia para llave {IdempotencyKey}",
+                idempotencyKey);
+            await idempotencyService.ReleaseLockAsync(idempotencyKey, CancellationToken.None);
+            return new TransferResult(TransferStatus.ConcurrencyError, StatusCodes.Status503ServiceUnavailable, null,
+                "Tiempo de espera agotado al procesar la transferencia. Intente nuevamente con la misma llave de idempotencia.",
+                "TRANSFER_TIMEOUT");
         }
         catch (DomainException ex)
         {
@@ -95,13 +115,13 @@ public class CreateTransferHandler(
                     ex.Message);
             }
 
-            await idempotencyService.ReleaseLockAsync(idempotencyKey, ct);
+            await idempotencyService.ReleaseLockAsync(idempotencyKey, CancellationToken.None);
             return new TransferResult(TransferStatus.BusinessError, StatusCodes.Status422UnprocessableEntity, null,
                 ex.Message, ex.ErrorCode);
         }
         catch (Exception)
         {
-            await idempotencyService.ReleaseLockAsync(idempotencyKey, ct);
+            await idempotencyService.ReleaseLockAsync(idempotencyKey, CancellationToken.None);
             throw;
         }
     }
@@ -171,14 +191,20 @@ public class CreateTransferHandler(
 
         var idempotencyRecord =
             await dbContext.IdempotencyRecords.FirstOrDefaultAsync(r => r.IdempotencyKey == idempotencyKey, ct);
-        if (idempotencyRecord is not null)
+        if (idempotencyRecord is null || idempotencyRecord.Status != IdempotencyStatus.InProgress)
         {
-            idempotencyRecord.MarkAsCompleted(StatusCodes.Status201Created, responseJson);
+            throw new InvalidOperationException(
+                $"No se puede confirmar la transferencia: el registro de idempotencia '{idempotencyKey}' no existe o ya no está en estado InProgress.");
         }
+
+        idempotencyRecord.MarkAsCompleted(StatusCodes.Status201Created, responseJson);
 
         await dbContext.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
 
         return new TransferResult(TransferStatus.Created, StatusCodes.Status201Created, responseJson);
     }
+
+    private static string NormalizeAmount(decimal amount) =>
+        (amount == 0 ? 0m : amount).ToString("0.############################", CultureInfo.InvariantCulture);
 }
