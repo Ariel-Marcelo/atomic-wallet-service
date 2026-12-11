@@ -241,7 +241,7 @@ Este servicio está acotado intencionalmente al núcleo transaccional de idempot
 - **Sin autenticación ni control de propiedad de cuentas:** los endpoints no validan identidad (JWT/OAuth) ni verifican que el caller sea titular de `SourceAccountId`.
 - **Sin claves foráneas físicas:** las relaciones en `Transfers` y `LedgerEntries` están indexadas en la migración inicial, pero no tienen constraints `FOREIGN KEY` físicas en `WalletDbContext`.
 - **Sin purga automática de llaves de idempotencia:** los registros `Completed` en `IdempotencyRecords` no se eliminan automáticamente; en producción convendría un proceso de retención/limpieza (ej. purgar registros mayores a 24–72 h).
-- **Contención extrema en una misma cuenta (`503`):** bajo picos agresivos sobre el mismo par de cuentas, algunas peticiones pueden agotar los 5 reintentos de Polly y responder `503 Service Unavailable` (`HIGH_CONTENTION`) para que el cliente reintente con la misma llave (en una prueba de estrés de 50 hilos simultáneos sobre la misma cuenta se obtuvieron **45 respuestas `201 Created` y 5 respuestas `503`**, con saldo final 100% consistente).
+- **Contención extrema en una misma cuenta (`503`):** bajo picos agresivos sobre el mismo par de cuentas, algunas peticiones pueden agotar los 5 reintentos de Polly y responder `503 Service Unavailable` (`HIGH_CONTENTION`) para que el cliente reintente con la misma llave. Esto es reproducible con `dotnet test --filter Category=Stress --logger "console;verbosity=detailed"` (en una corrida local de referencia con 50 hilos simultáneos se obtuvieron **45 respuestas `201 Created` y 5 respuestas `503`**, cero errores `500` y saldo final 100% consistente; la proporción exacta varía en cada ejecución según el hardware y el *jitter* de Polly).
 - **Invariante entre timeout de Polly y TTL del lock:** el timeout total de Polly (**10 s**) debe mantenerse estrictamente menor que la duración del lock de idempotencia (**30 s**). Esta invariante reduce drásticamente la ventana de que un worker lento siga ejecutándose después de que otro reintento reclame el lock expirado.
 - **`ReleaseLockAsync` sin token de propiedad (*fencing token*):** la liberación del lock elimina el registro `InProgress` por `IdempotencyKey` sin verificar un identificador de propietario del lock. Añadir un *fencing token* queda planteado como mejora de fase 2.
 
@@ -273,18 +273,28 @@ cp .env.example .env
 # 2. Levantar SQL Server 2022 en Docker (lee MSSQL_SA_PASSWORD desde .env)
 docker compose up -d
 
-# 3. Exportar la cadena de conexión en tu sesión (o usar dotnet user-secrets)
-# En Bash: export $(grep -v '^#' .env | xargs)
-# En PowerShell: $env:ConnectionStrings__WalletDb = "Server=localhost,1433;Database=AtomicWalletDb;User Id=sa;Password=<tu-password>;TrustServerCertificate=True;"
+# 3. Configurar la cadena de conexión (elige una opción):
+# Opción A (Recomendada, persiste entre terminales e IDEs como Rider/VS):
+dotnet user-secrets init --project src/AtomicWallet.Api
+dotnet user-secrets set "ConnectionStrings:WalletDb" "Server=localhost,1433;Database=AtomicWalletDb;User Id=sa;Password=<tu-password>;TrustServerCertificate=True;" --project src/AtomicWallet.Api
+# Opción B (Solo para la sesión actual de terminal):
+#   Bash:       export $(grep -v '^#' .env | xargs)
+#   PowerShell: $env:ConnectionStrings__WalletDb = "Server=localhost,1433;Database=AtomicWalletDb;User Id=sa;Password=<tu-password>;TrustServerCertificate=True;"
 
-# 4. Compilar y aplicar migraciones
+# 4. Instalar la herramienta CLI de EF Core (solo la primera vez)
+dotnet tool install --global dotnet-ef
+
+# 5. Compilar y aplicar migraciones
 dotnet build
 dotnet ef database update --project src/AtomicWallet.Api
 
-# 5. Ejecutar la suite de pruebas (aplica migraciones automáticamente)
+# 6. Ejecutar la suite de pruebas (aplica migraciones automáticamente)
 dotnet test --logger "console;verbosity=detailed"
 
-# 6. Iniciar la API
+# (Opcional) Ejecutar solo la prueba de estrés de 50 hilos simultáneos
+dotnet test --filter Category=Stress --logger "console;verbosity=detailed"
+
+# 7. Iniciar la API
 dotnet run --project src/AtomicWallet.Api
 ```
 

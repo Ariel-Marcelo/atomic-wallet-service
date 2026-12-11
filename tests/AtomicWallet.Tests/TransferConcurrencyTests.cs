@@ -8,6 +8,7 @@ using AtomicWallet.Api.Features.Transfers.CreateTransfer;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Xunit.Abstractions;
 
 
 namespace AtomicWallet.Tests;
@@ -24,7 +25,7 @@ public sealed class WalletApiFactory : WebApplicationFactory<Program>, IAsyncLif
     public new Task DisposeAsync() => Task.CompletedTask;
 }
 
-public class TransferConcurrencyTests(WalletApiFactory factory)
+public class TransferConcurrencyTests(WalletApiFactory factory, ITestOutputHelper output)
     : IClassFixture<WalletApiFactory>
 {
     private readonly HttpClient _client = factory.CreateClient();
@@ -315,5 +316,31 @@ public class TransferConcurrencyTests(WalletApiFactory factory)
         var accountBLast = await GetAccountAsync(accountB.Id);
         Assert.Equal(900, accountALast.Balance);
         Assert.Equal(100, accountBLast.Balance);
+    }
+
+    // =========================================================================
+    // TEST 8 (STRESS): 50 Transferencias Concurrentes sobre la Misma Cuenta
+    // =========================================================================
+    [Fact]
+    [Trait("Category", "Stress")]
+    public async Task FiftyConcurrentTransfers_OnSameAccount_NeverReturn500_AndConserveMoney()
+    {
+        var accountA = await CreateAccountAsync(10_000);
+        var accountB = await CreateAccountAsync(0);
+
+        var responses = await Task.WhenAll(Enumerable.Range(0, 50).Select(_ =>
+            SendTransferAsync($"idem-{Guid.NewGuid()}",
+                new CreateTransferRequest(accountA.Id, accountB.Id, 10, "USD", "STRESS"))));
+
+        HttpStatusCode[] allowed = [HttpStatusCode.Created, HttpStatusCode.ServiceUnavailable];
+        Assert.All(responses, r => Assert.Contains(r.StatusCode, allowed));
+
+        var ok = responses.Count(r => r.StatusCode == HttpStatusCode.Created);
+        var unavailable = responses.Count(r => r.StatusCode == HttpStatusCode.ServiceUnavailable);
+        output.WriteLine($"Stress 50 hilos -> 201 Created: {ok}, 503 ServiceUnavailable: {unavailable}");
+
+        Assert.True(ok >= 1, "Al menos una transferencia concurrente debería completarse.");
+        Assert.Equal(10_000 - ok * 10, (await GetAccountAsync(accountA.Id)).Balance);
+        Assert.Equal(ok * 10, (await GetAccountAsync(accountB.Id)).Balance);
     }
 }
